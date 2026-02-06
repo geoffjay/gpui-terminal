@@ -47,11 +47,15 @@
 //! terminal.read(cx).focus_handle().focus(window);
 //! ```
 
+use crate::clipboard::Clipboard;
 use crate::colors::ColorPalette;
 use crate::event::{GpuiEventProxy, TerminalEvent};
 use crate::input::keystroke_to_bytes;
+use crate::mouse::{pixel_to_cell, selection_type_from_clicks, Selection, SelectionType};
 use crate::render::TerminalRenderer;
 use crate::terminal::TerminalState;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
 use gpui::{Edges, *};
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -411,6 +415,18 @@ pub struct TerminalView {
 
     /// Callback for terminal exit events
     exit_callback: Option<ExitCallback>,
+
+    /// Current text selection state
+    selection: Option<Selection>,
+
+    /// Whether a mouse drag is in progress
+    is_selecting: bool,
+
+    /// Click count for double/triple click detection (managed by GPUI)
+    last_click_count: usize,
+
+    /// Cached origin point for coordinate conversion
+    cached_origin: Point<Pixels>,
 }
 
 impl TerminalView {
@@ -532,6 +548,10 @@ impl TerminalView {
             title_callback: None,
             clipboard_store_callback: None,
             exit_callback: None,
+            selection: None,
+            is_selecting: false,
+            last_click_count: 0,
+            cached_origin: Point::default(),
         }
     }
 
@@ -732,49 +752,266 @@ impl TerminalView {
 
     /// Handle mouse down events.
     ///
-    /// Currently a placeholder for future mouse selection and interaction support.
+    /// Starts text selection at the clicked cell position.
     fn on_mouse_down(
         &mut self,
-        _event: &MouseDownEvent,
+        event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Request focus when clicking the terminal
         window.focus(&self.focus_handle);
-        cx.notify();
 
-        // TODO: Implement mouse selection
-        // - Convert pixel coordinates to cell coordinates
-        // - Start selection at clicked cell
-        // - Send mouse reports if mouse tracking is enabled
+        // Convert pixel position to cell coordinates
+        let cell = pixel_to_cell(
+            event.position,
+            self.cached_origin,
+            self.renderer.cell_width,
+            self.renderer.cell_height,
+        );
+
+        // Determine selection type based on click count
+        self.last_click_count = event.click_count;
+        let selection_type = selection_type_from_clicks(event.click_count);
+
+        // Start selection based on type
+        let selection = match selection_type {
+            SelectionType::Simple => {
+                // Character selection - start and end at same point
+                Selection::new(cell, cell, SelectionType::Simple)
+            }
+            SelectionType::Word => {
+                // Word selection - expand to word boundaries
+                let (start, end) = self.expand_to_word(cell);
+                Selection::new(start, end, SelectionType::Word)
+            }
+            SelectionType::Line => {
+                // Line selection - select entire line
+                let num_cols = self.state.cols();
+                let start = AlacPoint::new(cell.line, Column(0));
+                let end = AlacPoint::new(cell.line, Column(num_cols.saturating_sub(1)));
+                Selection::new(start, end, SelectionType::Line)
+            }
+        };
+
+        self.selection = Some(selection);
+        self.is_selecting = true;
+
+        cx.notify();
+    }
+
+    /// Expand a point to word boundaries.
+    ///
+    /// Returns (start, end) points of the word containing the given point.
+    fn expand_to_word(&self, point: AlacPoint) -> (AlacPoint, AlacPoint) {
+        let term_arc = self.state.term_arc();
+        let term = term_arc.lock();
+        let grid = term.grid();
+
+        let line = point.line;
+        let col = point.column.0;
+        let num_cols = grid.columns();
+
+        // Get the character at the clicked position
+        let cell = &grid[point];
+        let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+
+        // If clicked on whitespace, just return the single cell
+        if cell.c.is_whitespace() {
+            return (point, point);
+        }
+
+        // Find word start (scan left)
+        let mut start_col = col;
+        while start_col > 0 {
+            let prev_point = AlacPoint::new(line, Column(start_col - 1));
+            let prev_cell = &grid[prev_point];
+            if !is_word_char(prev_cell.c) {
+                break;
+            }
+            start_col -= 1;
+        }
+
+        // Find word end (scan right)
+        let mut end_col = col;
+        while end_col < num_cols - 1 {
+            let next_point = AlacPoint::new(line, Column(end_col + 1));
+            let next_cell = &grid[next_point];
+            if !is_word_char(next_cell.c) {
+                break;
+            }
+            end_col += 1;
+        }
+
+        (
+            AlacPoint::new(line, Column(start_col)),
+            AlacPoint::new(line, Column(end_col)),
+        )
     }
 
     /// Handle mouse up events.
     ///
-    /// Currently a placeholder for future mouse selection support.
+    /// Finalizes selection and copies selected text to clipboard.
     fn on_mouse_up(
         &mut self,
         _event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        // TODO: Implement mouse selection
-        // - End selection at released cell
-        // - Copy selection to clipboard if configured
+        if self.is_selecting {
+            self.is_selecting = false;
+
+            // Copy selection to clipboard if there's a non-empty selection
+            if let Some(ref selection) = self.selection {
+                if selection.start != selection.end {
+                    let text = self.extract_selection_text(selection);
+                    if !text.is_empty() {
+                        if let Ok(mut clipboard) = Clipboard::new() {
+                            let _ = clipboard.copy(&text);
+                        }
+                    }
+                }
+            }
+
+            cx.notify();
+        }
     }
 
     /// Handle mouse move events.
     ///
-    /// Currently a placeholder for future mouse selection support.
+    /// Extends selection when dragging with mouse button held.
     fn on_mouse_move(
         &mut self,
-        _event: &MouseMoveEvent,
+        event: &MouseMoveEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        // TODO: Implement mouse selection
-        // - Update selection range while dragging
-        // - Send mouse motion reports if mouse tracking is enabled
+        // Only process if we're in selection mode
+        if !self.is_selecting {
+            return;
+        }
+
+        // Convert pixel position to cell coordinates
+        let cell = pixel_to_cell(
+            event.position,
+            self.cached_origin,
+            self.renderer.cell_width,
+            self.renderer.cell_height,
+        );
+
+        // Clamp cell to grid bounds
+        let num_cols = self.state.cols();
+        let num_rows = self.state.rows();
+        let clamped_col = cell.column.0.min(num_cols.saturating_sub(1));
+        let clamped_line = cell.line.0.clamp(0, num_rows as i32 - 1);
+        let clamped_cell = AlacPoint::new(Line(clamped_line), Column(clamped_col));
+
+        // Get selection type and start point before borrowing mutably
+        let selection_info = self.selection.as_ref().map(|s| (s.selection_type, s.start));
+
+        if let Some((selection_type, sel_start)) = selection_info {
+            let new_end = match selection_type {
+                SelectionType::Simple => {
+                    // Character selection - just use the cell position
+                    clamped_cell
+                }
+                SelectionType::Word => {
+                    // Word selection - expand to word boundaries at new position
+                    if clamped_cell > sel_start {
+                        let (_, word_end) = self.expand_to_word(clamped_cell);
+                        word_end
+                    } else {
+                        // Selecting backwards
+                        let (word_start, _) = self.expand_to_word(clamped_cell);
+                        word_start
+                    }
+                }
+                SelectionType::Line => {
+                    // Line selection - select entire line
+                    let end_col = Column(num_cols.saturating_sub(1));
+                    AlacPoint::new(clamped_cell.line, end_col)
+                }
+            };
+
+            // Now mutably borrow to update
+            if let Some(ref mut selection) = self.selection {
+                selection.end = new_end;
+            }
+        }
+
+        cx.notify();
+    }
+
+    /// Extract text from the current selection.
+    ///
+    /// Returns the selected text as a string, preserving line breaks.
+    fn extract_selection_text(&self, selection: &Selection) -> String {
+        let term_arc = self.state.term_arc();
+        let term = term_arc.lock();
+        let grid = term.grid();
+
+        // Normalize selection (ensure start < end)
+        let (start, end) = if selection.start < selection.end {
+            (selection.start, selection.end)
+        } else {
+            (selection.end, selection.start)
+        };
+
+        let mut result = String::new();
+        let num_cols = grid.columns();
+
+        // Iterate through selected lines
+        let mut current_line = start.line;
+        while current_line <= end.line {
+            let start_col = if current_line == start.line {
+                start.column.0
+            } else {
+                0
+            };
+            let end_col = if current_line == end.line {
+                end.column.0
+            } else {
+                num_cols - 1
+            };
+
+            // Collect characters from this line
+            let mut line_text = String::new();
+            for col in start_col..=end_col {
+                let point = AlacPoint::new(current_line, Column(col));
+                let cell = &grid[point];
+
+                // Skip wide char spacers
+                if cell.flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+
+                line_text.push(cell.c);
+            }
+
+            // Trim trailing spaces from each line (terminal convention)
+            let trimmed = line_text.trim_end();
+            result.push_str(trimmed);
+
+            // Add newline between lines (but not after the last line)
+            if current_line < end.line {
+                result.push('\n');
+            }
+
+            current_line = Line(current_line.0 + 1);
+        }
+
+        result
+    }
+
+    /// Get the current selection, if any.
+    pub fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
+    }
+
+    /// Clear the current selection.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.is_selecting = false;
     }
 
     /// Handle scroll events.
@@ -965,11 +1202,19 @@ impl Render for TerminalView {
         // Process any pending events
         self.process_events(window, cx);
 
+        // Update cached origin for mouse coordinate conversion
+        // This uses padding since bounds.origin is (0,0) for the content area
+        self.cached_origin = Point {
+            x: self.config.padding.left,
+            y: self.config.padding.top,
+        };
+
         // Get terminal state and renderer for rendering
         let state_arc = self.state.term_arc();
         let renderer = self.renderer.clone();
         let resize_callback = self.resize_callback.clone();
         let padding = self.config.padding;
+        let selection = self.selection.clone();
 
         div()
             .size_full()
@@ -1039,8 +1284,8 @@ impl Render for TerminalView {
                             term.resize(TermSize { cols, rows });
                         }
 
-                        // Paint the terminal with measured dimensions
-                        measured_renderer.paint(bounds, padding, &term, window, cx);
+                        // Paint the terminal with measured dimensions and selection
+                        measured_renderer.paint(bounds, padding, &term, selection.as_ref(), window, cx);
                     },
                 )
                 .size_full(),
