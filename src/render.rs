@@ -551,15 +551,16 @@ impl TerminalRenderer {
                 // Check if this line is within the selection
                 if term_line >= sel_start.line && term_line <= sel_end.line {
                     // Determine start and end columns for this line
+                    let max_col = num_cols.saturating_sub(1);
                     let start_col = if term_line == sel_start.line {
-                        sel_start.column.0
+                        sel_start.column.0.min(max_col)
                     } else {
                         0
                     };
                     let end_col = if term_line == sel_end.line {
-                        sel_end.column.0
+                        sel_end.column.0.min(max_col)
                     } else {
-                        num_cols.saturating_sub(1)
+                        max_col
                     };
 
                     // Draw selection highlight

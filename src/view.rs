@@ -962,16 +962,17 @@ impl TerminalView {
 
         // Iterate through selected lines
         let mut current_line = start.line;
+        let max_col = num_cols.saturating_sub(1);
         while current_line <= end.line {
             let start_col = if current_line == start.line {
-                start.column.0
+                start.column.0.min(max_col)
             } else {
                 0
             };
             let end_col = if current_line == end.line {
-                end.column.0
+                end.column.0.min(max_col)
             } else {
-                num_cols - 1
+                max_col
             };
 
             // Collect characters from this line
